@@ -1,0 +1,180 @@
+name: Evo ARM binutils
+
+on:
+  push:
+    branches: [evo]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell || 'bash' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            ext: tar.gz
+          - platform: macos-arm64
+            runner: macos-15
+            ext: tar.gz
+          - platform: windows-x64
+            runner: windows-latest
+            ext: zip
+            shell: msys2 {0}
+
+    steps:
+      - name: Keep configure scripts in LF format
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex
+
+      - name: Install native Windows build tools
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            make bison flex diffutils zip
+
+      - name: Build ARM binutils with the uClinux FDPIC linker emulation
+        run: |
+          set -eo pipefail
+          mkdir build
+          cd build
+          configure_args=()
+          case "$RUNNER_OS" in
+            macOS) configure_args+=(--with-system-zlib) ;;
+            Windows) export LDFLAGS=-static ;;
+          esac
+
+          CFLAGS=-O2 CXXFLAGS=-O2 ../configure \
+            --target=arm-none-eabi --enable-targets=arm-uclinuxfdpiceabi \
+            --with-arch=armv8-m.main --with-mode=thumb \
+            --disable-gdb --disable-gdbserver --disable-sim --disable-gprof --disable-gprofng \
+            --disable-nls --disable-plugins --disable-werror --disable-shared --enable-static \
+            --without-zstd --without-debuginfod "${configure_args[@]}"
+          make_args=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # -all-static is a libtool flag, not valid for configure's GCC probes.
+            make -j4 configure-host MAKEINFO=true
+            make_args+=(LDFLAGS=-all-static)
+          fi
+          make -j4 all-binutils all-gas all-ld MAKEINFO=true "${make_args[@]}"
+
+      - name: Stage and test the SDK tools
+        run: |
+          set -euo pipefail
+          exe=
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=.exe; fi
+          tools=package/binutils
+          mkdir -p "$tools/license"
+          cp COPYING3 COPYING3.LIB "$tools/license/"
+
+          # Clang's --prefix and the SDK install rules expect unprefixed tool names.
+          cp "build/ld/ld-new$exe" "$tools/ld$exe"
+          cp "build/gas/as-new$exe" "$tools/as$exe"
+          cp "build/binutils/nm-new$exe" "$tools/nm$exe"
+          cp "build/binutils/strip-new$exe" "$tools/strip$exe"
+          for tool in ar objcopy ranlib size; do
+            cp "build/binutils/$tool$exe" "$tools/"
+          done
+
+          printf '%s\n' '.syntax unified' '.thumb' '.text' '.global test_func' '.thumb_func' 'test_func: bx lr' |
+            "$tools/as" --fdpic -mcpu=cortex-m33+nodsp+nofp -mthumb -o test.o
+          "$tools/ar" rc test.a test.o
+          "$tools/ranlib" test.a
+          "$tools/ld" -m armelf_linux_fdpiceabi -shared -z noexecstack --no-undefined -u test_func test.a -o test.so
+          "$tools/nm" -D test.so | grep ' T test_func'
+          "$tools/strip" --strip-unneeded test.so
+          "$tools/size" test.so
+          "$tools/objcopy" -O binary test.so test.bin
+          test -s test.bin
+          build/binutils/readelf -h test.so | grep 'ARM FDPIC'
+
+          printf '%s\n' '.syntax unified' 'movw r1, :lower16:global(sbrel)' 'movt r1, :upper16:global(sbrel)' |
+            "$tools/as" -mcpu=cortex-m33+nodsp+nofp -mthumb -o sbrel.o
+          relocs=$(build/binutils/readelf -Wr sbrel.o)
+          grep 'R_ARM_THM_MOVW_BREL_NC .*global' <<< "$relocs"
+          grep 'R_ARM_THM_MOVT_BREL .*global' <<< "$relocs"
+
+          "$tools/as" -mcpu=cortex-m33+nodsp+nofp -mthumb -o sbrel32.o ld/testsuite/ld-arm/sbrel32.s
+          "$tools/ld" -m armelf -T ld/testsuite/ld-arm/sbrel32.ld -o sbrel32.elf sbrel32.o
+          words=$(build/binutils/objdump -s -j .text -j .debug_test sbrel32.elf)
+          grep '8000 00000000 08000000 fc000000 01000000' <<< "$words"
+          grep '0000 04000020 fc000020' <<< "$words"
+
+      - name: Package binutils
+        working-directory: package
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.ext }}" == "zip" ]]; then
+            zip -r "../evo-binutils-${{ matrix.platform }}.zip" binutils
+          else
+            tar -czf "../evo-binutils-${{ matrix.platform }}.tar.gz" binutils
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: evo-binutils-${{ matrix.platform }}
+          path: evo-binutils-${{ matrix.platform }}.${{ matrix.ext }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: evo-binutils-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: sha256sum evo-binutils-linux-x64.tar.gz evo-binutils-macos-arm64.tar.gz evo-binutils-windows-x64.zip > SHA256SUMS
+
+      - name: Publish release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # 3.0.6
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'nightly' }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          files: |
+            evo-binutils-linux-x64.tar.gz
+            evo-binutils-macos-arm64.tar.gz
+            evo-binutils-windows-x64.zip
+            SHA256SUMS
+
+      - name: Advance nightly tag
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true --silent
