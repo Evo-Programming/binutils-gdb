@@ -4229,6 +4229,12 @@ enum bfd_reloc_code_real
   BFD_RELOC_ARM_THUMB_MOVW_PCREL,
   BFD_RELOC_ARM_THUMB_MOVT_PCREL,
 
+  /* Static-base-relative halfword relocations for MOVW and MOVT instructions.  */
+  BFD_RELOC_ARM_MOVW_BREL_NC,
+  BFD_RELOC_ARM_MOVT_BREL,
+  BFD_RELOC_ARM_THUMB_MOVW_BREL_NC,
+  BFD_RELOC_ARM_THUMB_MOVT_BREL,
+
   /* ARM FDPIC specific relocations.  */
   BFD_RELOC_ARM_GOTFUNCDESC,
   BFD_RELOC_ARM_GOTOFFFUNCDESC,

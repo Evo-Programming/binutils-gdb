@@ -6181,6 +6181,38 @@ parse_half (char **str)
   if (my_get_expression (&inst.relocs[0].exp, &p, GE_NO_PREFIX))
     return FAIL;
 
+  if (inst.relocs[0].type == BFD_RELOC_ARM_MOVW
+      || inst.relocs[0].type == BFD_RELOC_ARM_MOVT)
+    {
+      /* Use the same suffix as for data, with a relocation for each half.  */
+      char *suffix = p;
+      if (parse_reloc (&suffix) == BFD_RELOC_ARM_SBREL32)
+	{
+	  if (inst.relocs[0].exp.X_op != O_symbol)
+	    {
+	      inst.error = _("symbol expected with (sbrel)");
+	      return FAIL;
+	    }
+	  p = suffix;
+	  skip_whitespace (p);
+	  if (*p == '+' || *p == '-')
+	    {
+	      expressionS addend;
+	      if (my_get_expression (&addend, &p, GE_NO_PREFIX))
+		return FAIL;
+	      if (addend.X_op != O_constant)
+		{
+		  inst.error = _("constant addend expected with (sbrel)");
+		  return FAIL;
+		}
+	      inst.relocs[0].exp.X_add_number += (valueT) addend.X_add_number;
+	    }
+	  inst.relocs[0].type = (inst.relocs[0].type == BFD_RELOC_ARM_MOVW
+				 ? BFD_RELOC_ARM_MOVW_BREL_NC
+				 : BFD_RELOC_ARM_MOVT_BREL);
+	}
+    }
+
   if (inst.relocs[0].type == BFD_RELOC_UNUSED)
     {
       if (inst.relocs[0].exp.X_op != O_constant)
@@ -9906,9 +9938,11 @@ do_mov16 (void)
   bool top;
 
   top = (inst.instruction & 0x00400000) != 0;
-  constraint (top && inst.relocs[0].type == BFD_RELOC_ARM_MOVW,
+  constraint (top && (inst.relocs[0].type == BFD_RELOC_ARM_MOVW
+		      || inst.relocs[0].type == BFD_RELOC_ARM_MOVW_BREL_NC),
 	      _(":lower16: not allowed in this instruction"));
-  constraint (!top && inst.relocs[0].type == BFD_RELOC_ARM_MOVT,
+  constraint (!top && (inst.relocs[0].type == BFD_RELOC_ARM_MOVT
+		       || inst.relocs[0].type == BFD_RELOC_ARM_MOVT_BREL),
 	      _(":upper16: not allowed in this instruction"));
   inst.instruction |= inst.operands[0].reg << 12;
   if (inst.relocs[0].type == BFD_RELOC_UNUSED)
@@ -13090,6 +13124,16 @@ do_t_mov16 (void)
     {
       constraint (!top, _(":upper16: not allowed in this instruction"));
       inst.relocs[0].type = BFD_RELOC_ARM_THUMB_MOVT;
+    }
+  else if (inst.relocs[0].type == BFD_RELOC_ARM_MOVW_BREL_NC)
+    {
+      constraint (top, _(":lower16: not allowed in this instruction"));
+      inst.relocs[0].type = BFD_RELOC_ARM_THUMB_MOVW_BREL_NC;
+    }
+  else if (inst.relocs[0].type == BFD_RELOC_ARM_MOVT_BREL)
+    {
+      constraint (!top, _(":upper16: not allowed in this instruction"));
+      inst.relocs[0].type = BFD_RELOC_ARM_THUMB_MOVT_BREL;
     }
 
   Rd = inst.operands[0].reg;
@@ -28817,6 +28861,17 @@ md_apply_fix (fixS *	fixP,
       fixP->fx_done = 0;
       return;
 
+    case BFD_RELOC_ARM_MOVW_BREL_NC:
+    case BFD_RELOC_ARM_MOVT_BREL:
+    case BFD_RELOC_ARM_THUMB_MOVW_BREL_NC:
+    case BFD_RELOC_ARM_THUMB_MOVT_BREL:
+      if (fixP->fx_done)
+	{
+	  as_bad_where (fixP->fx_file, fixP->fx_line,
+			_("symbol expected with (sbrel)"));
+	  return;
+	}
+      /* Fall through.  */
     case BFD_RELOC_ARM_MOVW:
     case BFD_RELOC_ARM_MOVT:
     case BFD_RELOC_ARM_THUMB_MOVW:
@@ -28837,7 +28892,9 @@ md_apply_fix (fixS *	fixP,
 	    }
 
 	  if (fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVW
-	      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVT)
+	      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVT
+	      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVW_BREL_NC
+	      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVT_BREL)
 	    {
 	      newval = get_thumb32_insn (buf);
 	      newval &= 0xfbf08f00;
@@ -29420,6 +29477,10 @@ tc_gen_reloc (asection *section, fixS *fixp)
     case BFD_RELOC_ARM_ROSEGREL32:
     case BFD_RELOC_ARM_SBREL32:
     case BFD_RELOC_ARM_PREL31:
+    case BFD_RELOC_ARM_MOVW_BREL_NC:
+    case BFD_RELOC_ARM_MOVT_BREL:
+    case BFD_RELOC_ARM_THUMB_MOVW_BREL_NC:
+    case BFD_RELOC_ARM_THUMB_MOVT_BREL:
     case BFD_RELOC_ARM_TARGET2:
     case BFD_RELOC_ARM_TLS_LDO32:
     case BFD_RELOC_ARM_PCREL_CALL:
@@ -29777,7 +29838,11 @@ arm_fix_adjustable (fixS * fixP)
       || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVW
       || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVT
       || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVW_PCREL
-      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVT_PCREL)
+      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVT_PCREL
+      || fixP->fx_r_type == BFD_RELOC_ARM_MOVW_BREL_NC
+      || fixP->fx_r_type == BFD_RELOC_ARM_MOVT_BREL
+      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVW_BREL_NC
+      || fixP->fx_r_type == BFD_RELOC_ARM_THUMB_MOVT_BREL)
     return false;
 
   /* BFD_RELOC_ARM_THUMB_ALU_ABS_Gx_NC relocations have VERY limited

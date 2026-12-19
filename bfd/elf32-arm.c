@@ -2061,6 +2061,10 @@ static const struct elf32_arm_reloc_map elf32_arm_reloc_map[] =
     {BFD_RELOC_ARM_THUMB_MOVT,	     R_ARM_THM_MOVT_ABS},
     {BFD_RELOC_ARM_THUMB_MOVW_PCREL, R_ARM_THM_MOVW_PREL_NC},
     {BFD_RELOC_ARM_THUMB_MOVT_PCREL, R_ARM_THM_MOVT_PREL},
+    {BFD_RELOC_ARM_MOVW_BREL_NC,      R_ARM_MOVW_BREL_NC},
+    {BFD_RELOC_ARM_MOVT_BREL,         R_ARM_MOVT_BREL},
+    {BFD_RELOC_ARM_THUMB_MOVW_BREL_NC, R_ARM_THM_MOVW_BREL_NC},
+    {BFD_RELOC_ARM_THUMB_MOVT_BREL,   R_ARM_THM_MOVT_BREL},
     {BFD_RELOC_ARM_ALU_PC_G0_NC, R_ARM_ALU_PC_G0_NC},
     {BFD_RELOC_ARM_ALU_PC_G0, R_ARM_ALU_PC_G0},
     {BFD_RELOC_ARM_ALU_PC_G1_NC, R_ARM_ALU_PC_G1_NC},
@@ -10141,6 +10145,25 @@ identify_add_or_sub (bfd_vma insn)
   return 0;
 }
 
+/* Find B(S) by section membership, not by address: the RO and RW
+   segments of an RWPI image may have overlapping virtual addresses.  */
+static bfd_vma
+elf32_arm_static_base (bfd *output_bfd, asection *sym_sec)
+{
+  struct elf_segment_map *m;
+
+  if (sym_sec != NULL && sym_sec->output_section != NULL
+      && bfd_get_flavour (output_bfd) == bfd_target_elf_flavour)
+    for (m = elf_seg_map (output_bfd); m != NULL; m = m->next)
+      if (m->p_type == PT_LOAD)
+	for (unsigned int i = 0; i < m->count; i++)
+	  if (m->sections[i] == sym_sec->output_section)
+	    return elf_tdata (output_bfd)->phdr[m->idx].p_vaddr;
+
+  /* Absolute symbols and flat output have no load segment.  */
+  return 0;
+}
+
 /* Perform a relocation as part of a final link.  */
 
 static bfd_reloc_status_type
@@ -10741,6 +10764,26 @@ elf32_arm_final_link_relocate (reloc_howto_type *	    howto,
 	  break;
 	}
 
+      bfd_put_32 (input_bfd, value, hit_data);
+      return bfd_reloc_ok;
+
+    case R_ARM_SBREL32:
+      /* AAELF32: ((S + A) | T) - B(S).  For non-allocated sections
+	 such as DWARF, use a zero static base, as in LLD.  */
+      value += addend;
+      if (branch_type == ST_BRANCH_TO_THUMB)
+	value |= 1;
+      if (input_section->flags & SEC_ALLOC)
+	{
+	  /* There is no dynamic SBREL32 relocation.  */
+	  if (h != NULL && bfd_link_pic (info)
+	      && !SYMBOL_REFERENCES_LOCAL (info, h))
+	    {
+	      *unresolved_reloc_p = true;
+	      return bfd_reloc_ok;
+	    }
+	  value -= elf32_arm_static_base (output_bfd, sym_sec);
+	}
       bfd_put_32 (input_bfd, value, hit_data);
       return bfd_reloc_ok;
 
